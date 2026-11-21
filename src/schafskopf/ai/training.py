@@ -164,8 +164,6 @@ class Trainer:
                                  f"config says {list(cfg.hidden)}; use --reset to start over")
         else:
             self.model = ModelBundle.fresh(cfg, seed)
-        self.model.configure(self.learning_rate, LossConfig(cfg.value_coef, cfg.entropy_coef))
-
     # -- collection -------------------------------------------------------
     def _opponent(self, seat: int) -> Player:
         kind = self.opponents

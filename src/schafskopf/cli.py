@@ -16,7 +16,6 @@ import argparse
 import random
 import sys
 from dataclasses import replace
-from pathlib import Path
 
 from .ai.config import TIERS, data_dir, load_tier, model_path, project_root
 from .game import GameSettings, Match
