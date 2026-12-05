@@ -32,6 +32,18 @@ def model_path(tier: str) -> Path:
     return project_root() / "models" / f"{tier}.pt"
 
 
+def legacy_model_path(tier: str) -> Path:
+    return project_root() / "models" / f"{tier}.npz"
+
+
+def find_model(tier: str) -> Path | None:
+    """The model file to load: the ``.pt`` if present, else the legacy ``.npz``, else ``None``."""
+    for path in (model_path(tier), legacy_model_path(tier)):
+        if path.exists():
+            return path
+    return None
+
+
 def data_dir(tier: str) -> Path:
     return project_root() / "training_data" / tier
 

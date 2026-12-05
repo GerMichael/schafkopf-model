@@ -1,0 +1,18 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "uv: sync",
+            "type": "shell",
+            "command": "uv sync",
+            "problemMatcher": []
+        },
+        {
+            "label": "uv: run tests",
+            "type": "shell",
+            "command": "uv run pytest",
+            "problemMatcher": [],
+            "group": "test"
+        }
+    ]
+}

@@ -29,7 +29,8 @@ Files:
 
 ```
 config/tiers.toml               hyper-parameters (edit by hand)
-models/<tier>.npz               network weights + Adam state + metadata
+models/<tier>.pt                network weights + optimizer/scheduler state + metadata
+                                (old models/<tier>.npz is used as fallback if no .pt exists)
 training_data/<tier>/
     imitation_*.npz             vectors from the warm-start phase
     batch_*.npz                 vectors from each self-play batch
@@ -55,7 +56,7 @@ model     │    rule-based bots play `imitation_episodes` rounds;        │
           │  b) label every decision with the reward of its round        │
           │  c) save the vectors → training_data/<tier>/batch_*.npz      │
           │  d) `epochs` passes of minibatch Adam updates                │
-          │  e) save models/<tier>.npz, append to log.csv                │
+          │  e) save models/<tier>.pt,  append to log.csv                │
           └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -109,6 +110,38 @@ L = (Q(s, a) − R)²
 The AI announces the legal option with the highest Q (pass included). New
 networks start pessimistic (`Q(announce) ≈ −1`), and during training
 `bid_epsilon` of the bids are random to keep exploring.
+
+### Optimizer and learning-rate schedule
+
+Each net has its own `Learner` (`src/schafskopf/ai/learner.py`), which holds
+the optimizer, a learning-rate scheduler and the loss config:
+
+- **Optimizer:** Adam. A fresh model starts at `learning_rate` from
+  `config/tiers.toml`.
+- **Scheduler:** a scheduler is set up but not used yet. The default is
+  `ConstantLR(factor=1)`, so the learning rate never changes, and the
+  training loop never calls `lr_scheduler.step()`.
+- **Checkpointing:** the optimizer and scheduler state, plus the scheduler's
+  class name, are stored in `models/<tier>.pt` and restored on load. When
+  you resume, the learning rate is the one saved in the checkpoint, not the
+  one in `tiers.toml`. `--lr` overrides both by setting the learning rate
+  directly on the optimizer (`Learner.set_lr`).
+- **Supported schedulers:** only classes listed in `_SCHEDULERS` in
+  `learner.py` can be saved and loaded. Right now that is `ConstantLR` and
+  `StepLR`. Saving any other scheduler raises a `ValueError`.
+
+To use a real schedule later:
+
+1. Add the scheduler class to `_SCHEDULERS`. The factory only needs
+   placeholder arguments, because the real ones are restored from the saved
+   state.
+2. Pass it to `Learner.fresh(..., lr_scheduler=...)` (see `ModelBundle.fresh`
+   in `agent.py`). If it should be configurable, add a key to `TierConfig`.
+3. Call `lr_scheduler.step()` in the training loop, once per batch or once
+   per epoch, and document which one here.
+4. Decide how `--lr` should combine with it. `set_lr` only changes the
+   current learning rate, not the scheduler's `base_lrs`.
+5. Add the current learning rate to `log.csv`.
 
 ### Opponents during training
 
@@ -206,7 +239,8 @@ uv run schafskopf train --tier medium                  # rounds from config
 uv run schafskopf train --tier hard --episodes 100000  # any amount
 ```
 
-Each call loads `models/<tier>.npz`, plays, learns and saves after every batch.
+Each call loads `models/<tier>.pt` (or the legacy `models/<tier>.npz` if there is no `.pt`;
+the next save writes the `.pt`), plays, learns and saves after every batch.
 `Ctrl+C` stops safely; the last saved batch is kept.
 
 ### Change hyper-parameters
@@ -220,8 +254,13 @@ opponents = "heuristic"
 learning_rate = 0.0001
 ```
 
-and run `train` again. Most keys apply immediately. Changing `hidden`
-requires `--reset` because the stored weights no longer fit. One-off overrides
+and run `train` again. Most keys apply immediately. There are two exceptions:
+
+- `learning_rate` is only used for a fresh model, because a resumed model
+  keeps the learning rate saved in its checkpoint. To change it for an
+  existing model, use `--lr` (see
+  [Optimizer and learning-rate schedule](#optimizer-and-learning-rate-schedule)).
+- Changing `hidden` requires `--reset`, because the stored weights no longer fit. One-off overrides
 without editing the file: `--opponents`, `--lr`, `--imitation`.
 
 ### Start over
@@ -261,7 +300,7 @@ Results fluctuate by roughly ±1 ct per round with 4000 rounds.
 2. Play. If an opponent is too strong or weak, change its `temperature` /
    `epsilon` in `config/tiers.toml` (takes effect immediately, no retraining).
 3. Want stronger AI? `train --tier hard --episodes 200000`, then `evaluate`.
-4. Experimenting? Copy `models/hard.npz` aside first; it is a single file.
+4. Experimenting? Copy `models/hard.pt` aside first; it is a single file.
 
 ## 6. Reference results
 

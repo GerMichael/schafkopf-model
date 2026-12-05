@@ -15,19 +15,21 @@ from ..game import Observation
 from ..players.base import Player
 from ..rules import NUM_BIDS, GameType
 from ..scoring import RoundResult
-from .config import TierConfig, model_path
+from . import config
+from .config import TierConfig, find_model
 from .encoding import BID_DIM, PLAY_DIM, bid_mask, card_mask, encode_bid, encode_play
+from .errors import ModelLoadError
 from .learner import Learner, LossConfig
-from .network import PolicyValueNet
+from .network import PolicyValueNet, QNet
 
-MODEL_VERSION = 1
+MODEL_VERSION = 2
 
 
 @dataclass
 class ModelBundle:
     """Bidding and card-play networks (with their learners) of one tier, stored in models/<tier>.pt."""
 
-    bid_net: PolicyValueNet
+    bid_net: QNet
     play_net: PolicyValueNet
     bid_learner: Learner
     play_learner: Learner
@@ -37,49 +39,80 @@ class ModelBundle:
     def fresh(cls, tier_cfg: TierConfig, seed: int | None = None) -> ModelBundle:
         meta = {"version": MODEL_VERSION, "tier": tier_cfg.name, "episodes": 0, "batches": 0,
                 "created": time.strftime("%Y-%m-%d %H:%M:%S"), "hidden": list(tier_cfg.hidden)}
-        bid_net = PolicyValueNet(BID_DIM, NUM_BIDS, tier_cfg.hidden, seed)
+        bid_net = QNet(BID_DIM, NUM_BIDS, tier_cfg.hidden, seed)
         # Pessimistic start: announcing a game is assumed to cost money until
         # experience shows otherwise (the bid head predicts expected rewards).
         bid_net.set_action_bias(slice(1, None), -1.0)
         play_net = PolicyValueNet(PLAY_DIM, 32, tier_cfg.hidden, None if seed is None else seed + 1)
-        loss_cfg = LossConfig(tier_cfg.value_coef, tier_cfg.entropy_coef)
-        bid_learner = Learner.fresh(bid_net, learning_rate=tier_cfg.learning_rate, loss_cfg=loss_cfg)
-        play_learner = Learner.fresh(play_net, learning_rate=tier_cfg.learning_rate, loss_cfg=loss_cfg)
-
+        bid_learner, play_learner = cls.fresh_learners(bid_net, play_net, tier_cfg)
         return cls(bid_net, play_net, bid_learner, play_learner, meta)
+
+    @staticmethod
+    def fresh_learners(bid_net: QNet, play_net: PolicyValueNet, tier_cfg: TierConfig) -> tuple[Learner, Learner]:
+        """Fresh learners with the tier's learning rate and loss settings."""
+        loss_cfg = LossConfig(tier_cfg.value_coef, tier_cfg.entropy_coef)
+        return (Learner.fresh(bid_net, learning_rate=tier_cfg.learning_rate, loss_cfg=loss_cfg),
+                Learner.fresh(play_net, learning_rate=tier_cfg.learning_rate, loss_cfg=loss_cfg))
+
+    @staticmethod
+    def _version_message(path: Path, found_version: int | None) -> str:
+        if found_version is not None and found_version > MODEL_VERSION:
+            return (f"{path} was saved by a newer version of the model format (version {found_version}, expected "
+                    f"{MODEL_VERSION}); update the code")
+        legacy = path.with_suffix(".npz")
+        delete = f"delete it (then {legacy} is used)" if legacy.exists() else "delete it"
+        version_label = "unknown" if found_version is None else str(found_version)
+        return (f"{path} was saved by an older version of the model format (version {version_label}, expected "
+                f"{MODEL_VERSION}); {delete} or retrain with --reset")
 
     @classmethod
     def load(cls, path: Path) -> ModelBundle:
         ckpt = torch.load(path, weights_only=True)
+        found_version = ckpt.get("meta", {}).get("version")
+        if found_version != MODEL_VERSION:
+            raise ModelLoadError(cls._version_message(path, found_version))
         bid_ckpt, play_ckpt = ckpt["bid"], ckpt["play"]
-        
-        bid_net = PolicyValueNet.from_config(bid_ckpt["arch"])
-        bid_net.load_state_dict(bid_ckpt["model"])
-        play_net = PolicyValueNet.from_config(play_ckpt["arch"])
-        play_net.load_state_dict(play_ckpt["model"])
 
+        bid_net = QNet.from_config(bid_ckpt["arch"])
+        play_net = PolicyValueNet.from_config(play_ckpt["arch"])
+        if bid_net.input_dim != BID_DIM or play_net.input_dim != PLAY_DIM:
+            raise ModelLoadError(f"{path} was trained with a different state encoding; retrain with --reset")
+        bid_net.load_state_dict(bid_ckpt["model"])
+        play_net.load_state_dict(play_ckpt["model"])
         bid_learner = Learner.from_dict(bid_net, bid_ckpt["learner"])
         play_learner = Learner.from_dict(play_net, play_ckpt["learner"])
-        
-        bundle = cls(bid_net, play_net, ckpt["meta"], bid_learner, play_learner)
-        
-        if bundle.bid_net.input_dim != BID_DIM or bundle.play_net.input_dim != PLAY_DIM:
-            raise ValueError(f"{path} was trained with a different state encoding; retrain with --reset")
-        return bundle
+        return cls(bid_net, play_net, bid_learner, play_learner, ckpt["meta"])
 
     @classmethod
-    def load_tier(cls, tier: str) -> ModelBundle:
-        return cls.load(model_path(tier))
+    def load_tier(cls, tier: str, tier_cfg: TierConfig | None = None) -> ModelBundle:
+        """Load the tier's model: ``models/<tier>.pt``, or the legacy ``.npz`` if there is no ``.pt``."""
+        path = find_model(tier)
+        if path is None:
+            raise FileNotFoundError(f"no model for tier '{tier}' in {config.project_root() / 'models'}")
+        if path.suffix == ".npz":
+            from .legacy import load_legacy_npz
+
+            return load_legacy_npz(path, tier_cfg or config.load_tier(tier))
+        return cls.load(path)
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.meta["version"] = MODEL_VERSION  # legacy imports carry no version
         self.meta["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
         ckpt = {"meta": self.meta}
         for key, net, learner in (("bid", self.bid_net, self.bid_learner), ("play", self.play_net, self.play_learner)):
             ckpt[key] = {"arch": net.config, "model": net.state_dict(), "learner": learner.state_dict()}
         tmp = path.with_suffix(".tmp")
-        torch.save(ckpt, tmp)
-        tmp.replace(path)
+        try:
+            torch.save(ckpt, tmp)
+            # Re-reads the (small) file: a checkpoint load() would reject is a programming bug, caught here.
+            unsafe = torch.serialization.get_unsafe_globals_in_checkpoint(tmp)
+            if unsafe:
+                raise TypeError(f"model checkpoint contains objects that cannot be loaded with weights_only: {unsafe}")
+            tmp.replace(path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)  # cleanup only; the error propagates unchanged
+            raise
 
 
 def choose(probs: np.ndarray, mask: np.ndarray, temperature: float, epsilon: float,
@@ -157,7 +190,7 @@ class RLPlayer(Player):
         x, mask = encode_bid(obs), bid_mask(legal)
         net = self.model.bid_net
         q = net.logits(x)
-        probs, _ = net.predict(x, mask, max(self.bid_temperature, 1e-3))
+        probs = net.probs(x, mask, max(self.bid_temperature, 1e-3))
         action = choose(probs, mask, self.bid_temperature, self.bid_epsilon, self.rng, q)
         if self.recorder is not None:
             self._traj.bid_states.append(x)

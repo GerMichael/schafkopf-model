@@ -17,7 +17,8 @@ import random
 import sys
 from dataclasses import replace
 
-from .ai.config import TIERS, data_dir, load_tier, model_path, project_root
+from .ai.config import TIERS, data_dir, find_model, load_tier, project_root
+from .ai.errors import ModelLoadError
 from .game import GameSettings, Match
 from .players import HeuristicPlayer, Player, RandomPlayer
 from .players.human import HumanPlayer
@@ -48,15 +49,20 @@ _model_cache: dict = {}
 def make_ai(tier: str, name: str, rng: random.Random) -> Player:
     from .ai.agent import ModelBundle, RLPlayer
 
-    path = model_path(tier)
-    if not path.exists():
-        print(f"  ! No trained model for '{tier}' at {path}.")
+    path = find_model(tier)
+    if path is None:
+        print(f"  ! No trained model for '{tier}' in {project_root() / 'models'}.")
         print(f"    Train it with:  uv run schafskopf train --tier {tier}")
         print("    Using the rule-based bot instead for now.")
         return HeuristicPlayer(name, rng)
-    if tier not in _model_cache:
-        _model_cache[tier] = ModelBundle.load(path)
     cfg = load_tier(tier)
+    if tier not in _model_cache:
+        try:
+            _model_cache[tier] = ModelBundle.load_tier(tier, cfg)
+        except ModelLoadError as err:
+            print(f"  ! {err}")
+            print("    Using the rule-based bot instead for now.")
+            return HeuristicPlayer(name, rng)
     return RLPlayer(name, _model_cache[tier], cfg.temperature, cfg.epsilon, rng, tier=tier)
 
 
@@ -152,8 +158,12 @@ def train_tier(tier: str, episodes: int | None = None, reset: bool = False, oppo
     cfg = load_tier(tier)
     if imitation is not None:
         cfg = replace(cfg, imitation_episodes=imitation)
-    trainer = Trainer(cfg, reset=reset, seed=seed, opponents=opponents,
-                      learning_rate=learning_rate, save_data=save_data)
+    try:
+        trainer = Trainer(cfg, reset=reset, seed=seed, opponents=opponents,
+                          learning_rate=learning_rate, save_data=save_data)
+    except ModelLoadError as err:
+        print(f"  {err}")
+        return
     total = episodes or cfg.episodes
     print(bold(f"\nTraining tier '{tier}' for {total} rounds "
                f"(opponents: {trainer.opponents}, hidden {list(cfg.hidden)})"))
@@ -177,13 +187,17 @@ def show_data() -> None:
 
     print(bold(f"\nProject folder: {project_root()}"))
     for tier in TIERS:
-        path = model_path(tier)
+        path = find_model(tier)
         print(bold(f"\n[{tier}]"))
-        if path.exists():
-            meta = ModelBundle.load(path).meta
-            print(f"  model: {path.name}, rounds trained {meta.get('episodes', 0)}, "
-                  f"imitation {meta.get('imitation_episodes', 0)}, batches {meta.get('batches', 0)}, "
-                  f"hidden {meta.get('hidden')}, updated {meta.get('updated', '?')}")
+        if path:
+            try:
+                meta = ModelBundle.load_tier(tier).meta
+            except ModelLoadError as err:
+                print(f"  model: {err}")
+            else:
+                print(f"  model: {path.name}, rounds trained {meta.get('episodes', 0)}, "
+                      f"imitation {meta.get('imitation_episodes', 0)}, batches {meta.get('batches', 0)}, "
+                      f"hidden {meta.get('hidden')}, updated {meta.get('updated', '?')}")
         else:
             print("  model: not trained yet")
         folder = data_dir(tier)
@@ -219,7 +233,12 @@ def training_menu() -> None:
 def replay_tier(tier: str, epochs: int, last: int | None = None) -> None:
     from .ai.training import Trainer
 
-    files, losses = Trainer(load_tier(tier)).replay(epochs, last)
+    try:
+        trainer = Trainer(load_tier(tier))
+    except ModelLoadError as err:
+        print(f"  {err}")
+        return
+    files, losses = trainer.replay(epochs, last)
     if not files:
         print(f"  No stored vectors in {data_dir(tier)} – run `train` first.")
         return
@@ -231,19 +250,27 @@ def evaluate_tier(tier: str, rounds: int, against: str, seed: int | None = None)
     from .ai.agent import ModelBundle
     from .ai.training import evaluate
 
-    if not model_path(tier).exists():
+    if find_model(tier) is None:
         print(f"  No model for '{tier}' yet.")
         return
-    model = ModelBundle.load(model_path(tier))
+    cfg = load_tier(tier)
+    try:
+        model = ModelBundle.load_tier(tier, cfg)
+    except ModelLoadError as err:
+        print(f"  {err}")
+        return
     opponent, mode, opp_temp, opp_eps = None, against, 0.0, 0.0
     if against in TIERS:
-        if not model_path(against).exists():
+        if find_model(against) is None:
             print(f"  No model for '{against}' yet.")
             return
         opp_cfg = load_tier(against)
-        opponent, mode = ModelBundle.load(model_path(against)), "model"
+        try:
+            opponent, mode = ModelBundle.load_tier(against, opp_cfg), "model"
+        except ModelLoadError as err:
+            print(f"  {err}")
+            return
         opp_temp, opp_eps = opp_cfg.temperature, opp_cfg.epsilon
-    cfg = load_tier(tier)
     r = evaluate(model, rounds, mode, seed, opponent, cfg.temperature, cfg.epsilon, opp_temp, opp_eps)
     print(f"  {tier} vs {against} over {rounds} rounds:")
     print(f"    {tier:>9}: {r['model_cents_per_round']:+.2f} ct per round and seat")

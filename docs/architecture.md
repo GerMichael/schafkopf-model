@@ -2,9 +2,9 @@
 
 ```
 schafskopf/
-├── pyproject.toml           uv project (Python ≥ 3.14, numpy)
+├── pyproject.toml           uv project (Python ≥ 3.14, torch, numpy)
 ├── config/tiers.toml        hand-editable AI tier settings
-├── models/                  trained networks: easy.npz, medium.npz, hard.npz
+├── models/                  trained networks: <tier>.pt (legacy <tier>.npz as fallback)
 ├── training_data/           training vectors, one folder per tier
 │   └── <tier>/batch_*.npz, imitation_*.npz, log.csv
 ├── docs/                    this documentation

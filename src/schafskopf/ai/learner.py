@@ -1,4 +1,4 @@
-"""Losses and optimisation for ``PolicyValueNet``.
+"""Losses and optimisation for ``PolicyValueNet`` (actor-critic) and ``QNet`` (Q-regression).
 
 Card play (actor-critic) – loss for one sample with return R, chosen action a
 and advantage A = clip(R - V(s))::
@@ -13,18 +13,17 @@ Bidding (contextual bandit) – the action head predicts Q(s, a)::
 from __future__ import annotations
 
 from dataclasses import dataclass
-from dataclasses_json import dataclass_json
 
 import numpy as np
 import torch
+from dataclasses_json import DataClassJsonMixin
 from torch.distributions import Categorical
 
-from .network import PolicyValueNet, masked_logits
+from .network import ActionNet, PolicyValueNet, QNet, masked_logits
 
 
-@dataclass_json
 @dataclass(frozen=True)
-class LossConfig:
+class LossConfig(DataClassJsonMixin):
     value_coef: float = 0.5
     entropy_coef: float = 0.01
     max_grad_norm: float = 1.0
@@ -51,13 +50,19 @@ def q_loss(q: torch.Tensor, actions: torch.Tensor, returns: torch.Tensor) -> tup
     """Squared error on the output of the action that was actually taken."""
     taken = q.gather(1, actions[:, None]).squeeze(1)
     loss = ((taken - returns) ** 2).mean()
-    return loss, {"policy_loss": 0.0, "value_loss": loss.item(), "entropy": 0.0}
+    return loss, {"q_loss": loss.item()}
+
+
+_SCHEDULERS = {
+    "ConstantLR": lambda optimizer: torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1),
+    "StepLR": lambda optimizer: torch.optim.lr_scheduler.StepLR(optimizer, step_size=1),
+}
 
 
 class Learner:
-    """Owns the optimizer for one net: Adam, global gradient-norm clipping, loss configuration."""
+    """Owns optimizer, lr scheduler and loss configuration for one net (global gradient-norm clipping included)."""
 
-    def __init__(self, net: PolicyValueNet, optimizer: torch.optim.Optimizer, 
+    def __init__(self, net: ActionNet, optimizer: torch.optim.Optimizer,
                  scheduler: torch.optim.lr_scheduler.LRScheduler, loss_cfg: LossConfig) -> None:
         self.net = net
         self.loss_cfg = loss_cfg
@@ -65,52 +70,67 @@ class Learner:
         self.lr_scheduler = scheduler
 
     @classmethod
-    def fresh(cls, net: PolicyValueNet, learning_rate: float = 1e-3, 
+    def fresh(cls, net: ActionNet, learning_rate: float = 1e-3,
               optimizer: torch.optim.Optimizer | None = None,
-              lr_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None, 
-              loss_cfg = LossConfig()):
-        """Creates a fresh learner for a policy net.
-         
+              lr_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
+              loss_cfg: LossConfig | None = None) -> Learner:
+        """Creates a fresh learner for an action net.
+
         Arguments:
-            optimizer (:class:`torch.optim.Optimizer`): the optimizer performing back propagation. Defaults to :class:`torch.optim.Adam`
-            learning_rate (:class:`float`): the learning rate. Defaults to `1e-3`
-            lr_scheduler (:class:`torch.optim.lr_scheduler.LRScheduler`): the learning rate scheduler adjusting the learning rate over time. Defaults to no adjustment (:class:`torch.optim.ConstantLR` with `factor=1`).
-            loss_cfg (:class:`LossConfig`): the config how to compute the loss
+            learning_rate (:class:`float`): the learning rate of the default optimizer
+                (ignored if ``optimizer`` is given). Defaults to `1e-3`
+            optimizer (:class:`torch.optim.Optimizer`): the optimizer performing back propagation.
+                Defaults to :class:`torch.optim.Adam`
+            lr_scheduler (:class:`torch.optim.lr_scheduler.LRScheduler`): the learning rate scheduler
+                (must belong to ``optimizer``). Defaults to no adjustment
+                (:class:`torch.optim.lr_scheduler.ConstantLR` with `factor=1`).
+                Only ConstantLR and StepLR can be checkpointed.
+            loss_cfg (:class:`LossConfig`): the config how to compute the loss. Defaults to ``LossConfig()``
         """
-        optimizer = torch.optim.Adam(net.parameters(), lr=learning_rate)
-        lr_scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1)
-        return cls(net, optimizer, lr_scheduler, loss_cfg)
-    
-    def state_dict(self):
-        """Returns the :class:`Learner` state as dict."""
+        if optimizer is None:
+            optimizer = torch.optim.Adam(net.parameters(), lr=learning_rate)
+        if lr_scheduler is None:
+            lr_scheduler = torch.optim.lr_scheduler.ConstantLR(optimizer, factor=1)
+        return cls(net, optimizer, lr_scheduler, LossConfig() if loss_cfg is None else loss_cfg)
+
+    def state_dict(self) -> dict:
+        """Returns the :class:`Learner` state as dict (optimizer, scheduler incl. its class name, loss config)."""
+        scheduler_name = type(self.lr_scheduler).__name__
+        if scheduler_name not in _SCHEDULERS:
+            raise ValueError(f"cannot checkpoint lr scheduler {scheduler_name!r}; supported: {sorted(_SCHEDULERS)}")
         return {
             "optimizer": self.optimizer.state_dict(),
             "lr_scheduler": self.lr_scheduler.state_dict(),
-            "loss_cfg": self.loss_cfg.to_dict()
+            "lr_scheduler_class": scheduler_name,
+            "loss_cfg": self.loss_cfg.to_dict(),
         }
 
     @classmethod
-    def from_dict(cls, net: PolicyValueNet, data: dict):
-        """Loads the Learner from data :class:`dict` where all saved fields resulting from :func:`state_dict` must be present."""
-        if not "optimizer" in data:
-            raise ValueError("lr_scheduler is missing in learner checkpoint data")
-        
+    def from_dict(cls, net: ActionNet, data: dict) -> Learner:
+        """Loads the Learner from a :class:`dict` produced by :func:`state_dict`; all its fields must be present.
+
+        Raises :class:`KeyError` if fields are missing and :class:`ValueError` if the checkpoint names an
+        unsupported lr scheduler; an optimizer state that does not fit ``net`` propagates torch's own error.
+        """
+        for key in ("optimizer", "lr_scheduler", "lr_scheduler_class", "loss_cfg"):
+            if key not in data:
+                raise KeyError(f"{key} is missing in learner checkpoint data")
+        scheduler_name = data["lr_scheduler_class"]
+        if scheduler_name not in _SCHEDULERS:
+            raise ValueError(f"unknown lr scheduler {scheduler_name!r} in learner checkpoint; supported: {sorted(_SCHEDULERS)}")
+
         optimizer = torch.optim.Adam(net.parameters())
         optimizer.load_state_dict(data["optimizer"])
+        saved_lrs = [group["lr"] for group in optimizer.param_groups]
 
-        if not "lr_scheduler" in data:
-            raise ValueError("lr_scheduler is missing in learner checkpoint data")
-        
-        lr_scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=10)
+        # placeholder arguments; the real ones come from the scheduler state
+        lr_scheduler = _SCHEDULERS[scheduler_name](optimizer)
         lr_scheduler.load_state_dict(data["lr_scheduler"])
+        # constructing the scheduler may touch the lr; the saved value is authoritative
+        for group, lr in zip(optimizer.param_groups, saved_lrs):
+            group["lr"] = lr
 
-        if not "loss_cfg" in data:
-            raise ValueError("loss_cfg is missing in learner checkpoint data")
-
-        loss_cfg = LossConfig(**data["loss_cfg"])
-
-        return cls(net, loss_cfg, optimizer, lr_scheduler)
-
+        return cls(net, optimizer, lr_scheduler, LossConfig.from_dict(data["loss_cfg"]))
 
     def set_lr(self, lr: float) -> None:
         for group in self.optimizer.param_groups:
@@ -130,6 +150,8 @@ class Learner:
     def train_step(self, x: np.ndarray, mask: np.ndarray, actions: np.ndarray, returns: np.ndarray,
                    supervised: bool = False) -> dict[str, float]:
         """One actor-critic step on a minibatch; returns loss statistics."""
+        if not isinstance(self.net, PolicyValueNet):
+            raise TypeError(f"train_step needs a PolicyValueNet, got {type(self.net).__name__}; use q_step for QNet")
         xt, at, rt = self._tensors(x, actions, returns)
         logits, value = self.net(xt)
         loss, stats = actor_critic_loss(logits, value, torch.as_tensor(mask, dtype=torch.bool), at, rt,
@@ -138,9 +160,10 @@ class Learner:
         return stats
 
     def q_step(self, x: np.ndarray, actions: np.ndarray, returns: np.ndarray) -> dict[str, float]:
-        """One Q-regression step (bidding); the value head is not trained."""
+        """One Q-regression step (bidding) on a ``QNet``."""
+        if not isinstance(self.net, QNet):
+            raise TypeError(f"q_step needs a QNet, got {type(self.net).__name__}; use train_step for PolicyValueNet")
         xt, at, rt = self._tensors(x, actions, returns)
-        loss, stats = q_loss(self.net(xt)[0], at, rt)
+        loss, stats = q_loss(self.net(xt), at, rt)
         self._step(loss)
         return stats
-        

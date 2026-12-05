@@ -50,11 +50,13 @@ For each of the four seats you pick a type and a name:
 | Type            | Who plays                                                   |
 |-----------------|-------------------------------------------------------------|
 | Human           | you, at the keyboard                                        |
-| AI – easy       | reinforcement-learning model `models/easy.npz`              |
-| AI – medium     | reinforcement-learning model `models/medium.npz`            |
-| AI – hard       | reinforcement-learning model `models/hard.npz`              |
+| AI – easy       | reinforcement-learning model `models/easy.pt`               |
+| AI – medium     | reinforcement-learning model `models/medium.pt`             |
+| AI – hard       | reinforcement-learning model `models/hard.pt`               |
 | Rule-based bot  | hand-written heuristic strategy (no learning)              |
 | Random bot      | random legal cards, rarely announces                       |
+
+(An old `models/<tier>.npz` is still used if there is no `.pt` for that tier.)
 
 Any combination is allowed:
 

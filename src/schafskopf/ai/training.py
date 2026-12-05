@@ -32,8 +32,9 @@ from ..players.base import Player
 from ..players.heuristic import HeuristicPlayer
 from ..players.random_player import RandomPlayer
 from .agent import ModelBundle, RLPlayer, Trajectory, round_reward
-from .config import TierConfig, data_dir, model_path
+from .config import TierConfig, data_dir, find_model, model_path
 from .encoding import BID_DIM, PLAY_DIM, bid_mask, card_mask, encode_bid, encode_play
+from .errors import ModelLoadError
 from .learner import Learner, LossConfig
 
 BATCH_KEYS = ("bid_states", "bid_masks", "bid_actions", "bid_returns",
@@ -83,7 +84,7 @@ def update_net(learner: Learner, states: np.ndarray, masks: np.ndarray, actions:
                epochs: int | None = None, supervised: bool = False,
                q_learning: bool = False) -> dict[str, float]:
     """Minibatch epochs over one batch of samples; learning rate and losses come from the learner."""
-    stats = {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0}
+    stats: dict[str, float] = {}
     n, steps = len(states), 0
     if n == 0:
         return stats
@@ -96,8 +97,8 @@ def update_net(learner: Learner, states: np.ndarray, masks: np.ndarray, actions:
             else:
                 s = learner.train_step(states[idx], masks[idx], actions[idx], returns[idx],
                                        supervised=supervised)
-            for k in stats:
-                stats[k] += s[k]
+            for k, v in s.items():
+                stats[k] = stats.get(k, 0.0) + v
             steps += 1
     return {k: v / steps for k, v in stats.items()}
 
@@ -152,18 +153,23 @@ class Trainer:
         self.rng = random.Random(seed)
         self.np_rng = np.random.default_rng(seed)
         self.opponents = opponents or cfg.opponents
-        self.learning_rate = learning_rate or cfg.learning_rate
         self.save_data = save_data
         self.settings = settings
         self.model_file = model_path(cfg.name)
         self.data_dir = data_dir(cfg.name)
-        if self.model_file.exists() and not reset:
-            self.model = ModelBundle.load(self.model_file)
-            if tuple(self.model.meta.get("hidden", cfg.hidden)) != tuple(cfg.hidden):
-                raise ValueError(f"{self.model_file} has hidden layers {self.model.meta['hidden']} but "
-                                 f"config says {list(cfg.hidden)}; use --reset to start over")
+        found_model_path = find_model(cfg.name)
+        if found_model_path and not reset:
+            self.model = ModelBundle.load_tier(cfg.name, cfg)
+            for kind, net in (("play", self.model.play_net), ("bid", self.model.bid_net)):
+                if tuple(net.hidden) != tuple(cfg.hidden):
+                    raise ModelLoadError(f"{found_model_path} has {kind} hidden layers {list(net.hidden)} but "
+                                         f"config says {list(cfg.hidden)}; use --reset to start over")
         else:
             self.model = ModelBundle.fresh(cfg, seed)
+        # base lr comes from the tier config (fresh) or the checkpoint (resume); --lr overrides both
+        if learning_rate is not None:
+            for learner in (self.model.bid_learner, self.model.play_learner):
+                learner.set_lr(learning_rate)
     # -- collection -------------------------------------------------------
     def _opponent(self, seat: int) -> Player:
         kind = self.opponents
@@ -199,7 +205,7 @@ class Trainer:
             return None
         self.data_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime('%Y%m%d-%H%M%S')
-        path = self.data_dir / f"{prefix}_{stamp}_{self.model.meta['batches']:06d}.npz"
+        path = self.data_dir / f"{prefix}_{stamp}_{self.model.meta.get('batches', 0):06d}.npz"
         np.savez_compressed(path, **arrays)
         batches = sorted(self.data_dir.glob("batch_*.npz"))
         for old in batches[: max(0, len(batches) - self.cfg.keep_batches)]:
@@ -225,7 +231,8 @@ class Trainer:
         play = update_net(self.model.play_learner, arrays["play_states"], arrays["play_masks"],
                           arrays["play_actions"], arrays["play_returns"], self.cfg, self.np_rng,
                           epochs, supervised)
-        return {**play, "bid_loss": bid["value_loss"]}
+        # zeros when there were no samples, so the log columns stay stable
+        return {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, **play, "bid_loss": bid.get("q_loss", 0.0)}
 
     def imitate(self, episodes: int, epochs: int = 5,
                 progress: Callable[[int, dict[str, float]], None] | None = None) -> ModelBundle:
